@@ -765,6 +765,82 @@ def test_configure_callback_port_uses_explicit_port():
     assert cfg["_resolved_port"] == 54321
 
 
+def test_configure_callback_port_defaults_redirect_host():
+    """Missing redirect_host resolves to 127.0.0.1 and is stored on cfg."""
+    import tools.mcp_oauth as mod
+    from tools.mcp_oauth import _configure_callback_port
+
+    cfg = {"redirect_port": 0}
+    _configure_callback_port(cfg)
+    assert cfg["_resolved_host"] == "127.0.0.1"
+    assert mod._oauth_host == "127.0.0.1"
+
+
+def test_configure_callback_port_accepts_localhost():
+    """redirect_host: localhost is valid for providers that require it."""
+    import tools.mcp_oauth as mod
+    from tools.mcp_oauth import _configure_callback_port
+
+    cfg = {"redirect_port": 0, "redirect_host": "localhost"}
+    _configure_callback_port(cfg)
+    assert cfg["_resolved_host"] == "localhost"
+    assert mod._oauth_host == "localhost"
+
+
+def test_configure_callback_port_rejects_non_loopback_host():
+    """Non-loopback redirect_host values are rejected."""
+    from tools.mcp_oauth import _configure_callback_port
+
+    with pytest.raises(ValueError, match="redirect_host"):
+        _configure_callback_port({"redirect_host": "0.0.0.0"})
+
+
+def test_build_client_metadata_uses_redirect_host():
+    """Client metadata redirect_uris use the configured redirect_host."""
+    pytest.importorskip("mcp")
+    from tools.mcp_oauth import _build_client_metadata, _configure_callback_port
+
+    cfg = {"redirect_port": 37949, "redirect_host": "localhost"}
+    _configure_callback_port(cfg)
+    md = _build_client_metadata(cfg)
+
+    uris = [str(u) for u in md.redirect_uris]
+    assert uris == ["http://localhost:37949/callback"]
+
+
+def test_build_client_metadata_default_redirect_host():
+    """Default redirect_uri uses 127.0.0.1 when redirect_host is omitted."""
+    pytest.importorskip("mcp")
+    from tools.mcp_oauth import _build_client_metadata, _configure_callback_port
+
+    cfg = {"redirect_port": 37950}
+    _configure_callback_port(cfg)
+    md = _build_client_metadata(cfg)
+
+    uris = [str(u) for u in md.redirect_uris]
+    assert uris == ["http://127.0.0.1:37950/callback"]
+
+
+def test_ssh_hint_uses_configured_redirect_host(monkeypatch, capsys):
+    """SSH tunnel hint must advertise the configured redirect_host."""
+    import tools.mcp_oauth as mco
+
+    monkeypatch.setattr(mco, "_oauth_port", 49200)
+    monkeypatch.setattr(mco, "_oauth_host", "localhost")
+    monkeypatch.setattr(mco, "_is_interactive", lambda: True)
+    monkeypatch.setenv("SSH_CLIENT", "1.2.3.4 1234 22")
+    monkeypatch.delenv("SSH_TTY", raising=False)
+    monkeypatch.setattr(mco, "_can_open_browser", lambda: False)
+
+    asyncio.get_event_loop().run_until_complete(
+        _redirect_handler("https://example.com/auth")
+    )
+
+    err = capsys.readouterr().err
+    assert "http://localhost:49200/callback" in err
+    assert "ssh -N -L 49200:localhost:49200" in err
+
+
 def test_build_oauth_auth_preserves_server_url_path():
     """server_url with path is forwarded to OAuthClientProvider unmodified.
 

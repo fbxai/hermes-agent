@@ -29,6 +29,7 @@ Configuration in config.yaml::
           client_secret: "secret"               # confidential clients only
           scope: "read write"                   # default: server-provided
           redirect_port: 0                      # 0 = auto-pick free port
+          redirect_host: 127.0.0.1               # set 'localhost' if required
           client_name: "My Custom Client"       # default: "Hermes Agent"
 """
 
@@ -91,9 +92,17 @@ class OAuthNonInteractiveError(RuntimeError):
 # Module-level state
 # ---------------------------------------------------------------------------
 
-# Port used by the most recent build_oauth_auth() call.  Exposed so that
-# tests can verify the callback server and the redirect_uri share a port.
+# Port / host used by the most recent build_oauth_auth() call.  Exposed so
+# that tests can verify the callback server and the redirect_uri share a
+# port, and so ``_wait_for_callback`` / ``_redirect_handler`` bind and print
+# the same loopback host advertised in the OAuth redirect_uri.
 _oauth_port: int | None = None
+_oauth_host: str = "127.0.0.1"
+
+# Only loopback hosts are valid redirect targets (RFC 8252 §7.3). Some
+# providers whitelist ``localhost`` but not ``127.0.0.1`` (or vice versa).
+_ALLOWED_REDIRECT_HOSTS = frozenset({"127.0.0.1", "localhost"})
+
 # Interactivity gate for OAuth stdin prompts. A ContextVar (NOT threading.local)
 # is required: background MCP discovery sets this on the discovery thread, but
 # the actual connect+OAuth runs on the dedicated `mcp-event-loop` thread via
@@ -153,6 +162,28 @@ def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def _resolve_redirect_host(cfg: dict) -> str:
+    """Return a validated loopback host from ``cfg['redirect_host']``.
+
+    Defaults to ``127.0.0.1``. Only ``127.0.0.1`` and ``localhost`` are
+    accepted — non-loopback values would turn the OAuth callback into a
+    network-facing listener.
+    """
+    raw = cfg.get("redirect_host", "127.0.0.1")
+    host = str(raw if raw is not None else "127.0.0.1").strip() or "127.0.0.1"
+    if host not in _ALLOWED_REDIRECT_HOSTS:
+        raise ValueError(
+            f"oauth.redirect_host must be one of "
+            f"{sorted(_ALLOWED_REDIRECT_HOSTS)}, got {host!r}"
+        )
+    return host
+
+
+def _callback_redirect_uri(host: str, port: int) -> str:
+    """Build the loopback redirect URI registered with the auth server."""
+    return f"http://{host}:{port}/callback"
 
 
 def _is_interactive() -> bool:
@@ -567,7 +598,7 @@ async def _redirect_handler(authorization_url: str) -> None:
     print(msg, file=sys.stderr)
 
     # On a remote SSH session the OAuth provider redirects to
-    # http://127.0.0.1:<port>/callback, which reaches the callback server on
+    # http://<redirect_host>:<port>/callback, which reaches the callback server on
     # the *remote* machine — not the user's local machine where the browser
     # opened.  Two ways out: paste the redirect URL back (default fallback,
     # offered by _wait_for_callback on interactive TTYs), or set up an SSH
@@ -575,7 +606,7 @@ async def _redirect_handler(authorization_url: str) -> None:
     if _oauth_port and (os.getenv("SSH_CLIENT") or os.getenv("SSH_TTY")):
         print(
             f"  Remote session detected. After you authorize, the provider redirects to\n"
-            f"    http://127.0.0.1:{_oauth_port}/callback\n"
+            f"    http://{_oauth_host}:{_oauth_port}/callback\n"
             f"  which only the listener on THIS machine can receive. Two options:\n"
             f"\n"
             f"    1. Easiest — when your browser shows a connection error after\n"
@@ -584,7 +615,7 @@ async def _redirect_handler(authorization_url: str) -> None:
             f"       enough to complete the flow.\n"
             f"\n"
             f"    2. Or forward the port first in a separate terminal:\n"
-            f"         ssh -N -L {_oauth_port}:127.0.0.1:{_oauth_port} <user>@<this-host>\n"
+            f"         ssh -N -L {_oauth_port}:{_oauth_host}:{_oauth_port} <user>@<this-host>\n"
             f"       then open the URL above and let it redirect normally.\n"
             f"\n"
             f"  See: https://hermes-agent.nousresearch.com/docs/guides/oauth-over-ssh\n",
@@ -650,9 +681,9 @@ async def _wait_for_callback() -> tuple[str, str | None]:
     # We just need to poll for the result.
     handler_cls, result = _make_callback_handler()
 
-    # Start a temporary server on the known port
+    # Start a temporary server on the known port / host
     try:
-        server = HTTPServer(("127.0.0.1", _oauth_port), handler_cls)
+        server = HTTPServer((_oauth_host, _oauth_port), handler_cls)
     except OSError:
         # Port already in use — the server from build_oauth_auth is running.
         # Fall back to polling the server started by build_oauth_auth.
@@ -813,40 +844,45 @@ def remove_oauth_tokens(server_name: str) -> None:
 
 
 def _configure_callback_port(cfg: dict) -> int:
-    """Pick or validate the OAuth callback port.
+    """Pick or validate the OAuth callback port (and redirect host).
 
-    Stores the resolved port into ``cfg['_resolved_port']`` so sibling
-    helpers (and the manager) can read it from the same dict. Returns the
+    Stores the resolved port into ``cfg['_resolved_port']`` and the
+    validated loopback host into ``cfg['_resolved_host']`` so sibling
+    helpers (and the manager) can read them from the same dict. Returns the
     resolved port.
 
-    NOTE: also sets the legacy module-level ``_oauth_port`` so existing
-    calls to ``_wait_for_callback`` keep working. The legacy global is
-    the root cause of issue #5344 (port collision on concurrent OAuth
-    flows); replacing it with a ContextVar is out of scope for this
+    NOTE: also sets the legacy module-level ``_oauth_port`` / ``_oauth_host``
+    so existing calls to ``_wait_for_callback`` keep working. The legacy
+    global is the root cause of issue #5344 (port collision on concurrent
+    OAuth flows); replacing it with a ContextVar is out of scope for this
     consolidation PR.
     """
-    global _oauth_port
+    global _oauth_port, _oauth_host
     requested = int(cfg.get("redirect_port", 0))
     port = _find_free_port() if requested == 0 else requested
+    host = _resolve_redirect_host(cfg)
     cfg["_resolved_port"] = port
+    cfg["_resolved_host"] = host
     _oauth_port = port  # legacy consumer: _wait_for_callback reads this
+    _oauth_host = host
     return port
 
 
 def _build_client_metadata(cfg: dict) -> "OAuthClientMetadata":
     """Build OAuthClientMetadata from the oauth config dict.
 
-    Requires ``cfg['_resolved_port']`` to have been populated by
-    :func:`_configure_callback_port` first.
+    Requires ``cfg['_resolved_port']`` / ``cfg['_resolved_host']`` to have
+    been populated by :func:`_configure_callback_port` first.
     """
     port = cfg.get("_resolved_port")
     if port is None:
         raise ValueError(
             "_configure_callback_port() must be called before _build_client_metadata()"
         )
+    host = cfg.get("_resolved_host") or _resolve_redirect_host(cfg)
     client_name = cfg.get("client_name", "Hermes Agent")
     scope = cfg.get("scope")
-    redirect_uri = f"http://127.0.0.1:{port}/callback"
+    redirect_uri = _callback_redirect_uri(host, port)
 
     metadata_kwargs: dict[str, Any] = {
         "client_name": client_name,
@@ -873,7 +909,8 @@ def _maybe_preregister_client(
     if not client_id:
         return
     port = cfg["_resolved_port"]
-    redirect_uri = f"http://127.0.0.1:{port}/callback"
+    host = cfg.get("_resolved_host") or _resolve_redirect_host(cfg)
+    redirect_uri = _callback_redirect_uri(host, port)
 
     info_dict: dict[str, Any] = {
         "client_id": client_id,
